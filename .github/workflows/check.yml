@@ -70,7 +70,7 @@ jobs:
           # 完美版过滤：只留指定国家家宽住宅、低风险、低延迟出口
           ALLOWED_COUNTRIES: 'JP,US,SG,HK,KR,VN,TH'
           RESIDENTIAL_ONLY: '1'
-          MAX_LATENCY_MS: '1000'
+          MAX_LATENCY_MS: '4500'
           MAX_RESIDENTIAL_PER_COUNTRY: '20'
           # 至少保留 1 个合格节点才发布；为 0 个时拒绝发布、保留旧订阅
           MIN_ELIGIBLE_NODES: '1'
