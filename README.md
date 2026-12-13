@@ -70,7 +70,7 @@ on:
 1. **国家**：只保留实际出口为 `JP,US,SG,HK,KR,VN,TH` 的节点。优先使用检测返回的出口国家（兼容 `exit.country_code`、`exit.location.country_code` 等结构），缺失时才回退节点自带国家。
 2. **家宽住宅**：只保留住宅属性节点，机房与未知属性全部过滤。注意 `MAX_DATACENTER_PER_COUNTRY=0` 在本项目表示“不限”，不是清零；清零靠 `RESIDENTIAL_ONLY=1` 过滤本身。
 3. **低风险**：出口 `is_datacenter` / `is_proxy` / `is_vpn`（兼容 `isProxy` / `isVPN` 等命名与嵌套结构）任一为真、或风险等级明确标为 high，即过滤。
-4. **低延迟**：延迟缺失或超过 `MAX_LATENCY_MS`（默认 `1000`）即过滤；按延迟升序排列，每国默认最多保留 20 个住宅节点，每个节点默认分配 2 条优选入口。
+4. **低延迟**：延迟缺失或超过 `MAX_LATENCY_MS`（默认 `4500`）即过滤；按延迟升序排列，每国默认最多保留 20 个住宅节点，每个节点默认分配 2 条优选入口。
 5. **最少发布保护**：过滤后合格节点少于 `MIN_ELIGIBLE_NODES`（默认 `1`）时拒绝发布、保留旧订阅。阈值只设 1 是为了避免严格过滤下某一轮暂时无合格节点就长期不更新；设得更高能保证订阅数量，但也更容易整轮不发布。
 
 ## 配置项
@@ -89,7 +89,7 @@ on:
 | `MIN_SUCCESS_RATIO` | `0` | 检测成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `ALLOWED_COUNTRIES` | `JP,US,SG,HK,KR,VN,TH` | 只保留这些实际出口国家/地区；设为空或 `*` / `ALL` 表示不限制 |
 | `RESIDENTIAL_ONLY` | `1` | `1` 只保留家宽住宅，机房/未知全部过滤；`0` 恢复旧行为 |
-| `MAX_LATENCY_MS` | `1000` | 延迟上限（毫秒），缺失或超限过滤；`0` 表示不限制延迟 |
+| `MAX_LATENCY_MS` | `4500` | 延迟上限（毫秒），缺失或超限过滤；`0` 表示不限制延迟 |
 | `MIN_ELIGIBLE_NODES` | `1` | 过滤后合格节点少于该数时拒绝发布、保留旧订阅 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `20` | 每个国家/地区写入 nodes.txt 的住宅节点上限，`0` 表示不限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `30` | 每个国家/地区写入 nodes.txt 的机房/未知节点上限，`0` 表示不限（完美版默认已被 `RESIDENTIAL_ONLY` 过滤） |

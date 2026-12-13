@@ -423,7 +423,7 @@ class Config:
     # 完美版过滤（空 allowed_countries = 不限制国家；max_latency_ms=0 = 不限制延迟）
     allowed_countries: tuple[str, ...] = DEFAULT_ALLOWED_COUNTRIES
     residential_only: bool = True
-    max_latency_ms: int = 1000
+    max_latency_ms: int = 4500
     min_eligible_nodes: int = 1
 
     @classmethod
@@ -475,7 +475,7 @@ class Config:
             merge_mirror=_env_bool("MERGE_MIRROR", True),
             allowed_countries=_env_countries("ALLOWED_COUNTRIES", DEFAULT_ALLOWED_COUNTRIES),
             residential_only=_env_bool("RESIDENTIAL_ONLY", True),
-            max_latency_ms=_env_int("MAX_LATENCY_MS", 1000, minimum=0),
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 4500, minimum=0),
             min_eligible_nodes=_env_int("MIN_ELIGIBLE_NODES", 1, minimum=0),
         )
 
