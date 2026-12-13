@@ -507,8 +507,8 @@ def test_perfect_filter_high_risk_exit(exit_info):
 
 def test_perfect_filter_latency_limit_and_missing():
     cfg = make_config()
-    assert cfg.max_latency_ms == 1000
-    assert vpngate.is_eligible_node(make_result(latency_ms=1000), cfg) is True
+    assert cfg.max_latency_ms == 4500
+    assert vpngate.is_eligible_node(make_result(latency_ms=4500), cfg) is True
     assert vpngate.is_eligible_node(make_result(latency_ms=1001), cfg) is False
     assert vpngate.is_eligible_node(make_result(latency_ms=None), cfg) is False
     assert vpngate.is_eligible_node(make_result(latency_ms="bad"), cfg) is False
@@ -593,7 +593,7 @@ def test_config_load_perfect_defaults(monkeypatch):
     cfg = vpngate.Config.load()
     assert cfg.allowed_countries == ("JP", "US", "SG", "HK", "KR", "VN", "TH")
     assert cfg.residential_only is True
-    assert cfg.max_latency_ms == 1000
+    assert cfg.max_latency_ms == 4500
     assert cfg.min_eligible_nodes == 1
     assert cfg.max_residential_per_country == 20
     assert cfg.edge_per_node == 2
