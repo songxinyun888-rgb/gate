@@ -12,7 +12,7 @@ on:
       max_nodes:
         description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
         required: false
-        default: '150'
+        default: '300'
       concurrency:
         description: '并发数（建议 16–24，过高易触发 Worker 限流）'
         required: false
@@ -61,17 +61,17 @@ jobs:
       - name: Run pipeline
         env:
           CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
+          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '30' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
+          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '300' }}
           CHECK_RETRIES: '1'
           EDGE_PER_NODE: '2'
           MIN_SUCCESS_RATIO: '0'
           # 完美版过滤：只留指定国家家宽住宅、低风险、低延迟出口
           ALLOWED_COUNTRIES: 'JP,US,SG,HK,KR,VN,TH'
           RESIDENTIAL_ONLY: '1'
-          MAX_LATENCY_MS: '4500'
-          MAX_RESIDENTIAL_PER_COUNTRY: '20'
+          MAX_LATENCY_MS: '3500'
+          MAX_RESIDENTIAL_PER_COUNTRY: '12'
           # 至少保留 1 个合格节点才发布；为 0 个时拒绝发布、保留旧订阅
           MIN_ELIGIBLE_NODES: '1'
         run: python vpngate.py
