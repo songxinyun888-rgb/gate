@@ -250,12 +250,12 @@ def sample_data():
 
 
 def test_build_nodes_text_caps_and_formats():
-    cfg = make_config(max_residential_per_country=1, max_datacenter_per_country=1)
+    # 完美版默认只留住宅：机房节点即使延迟更低也不会进入订阅
+    cfg = make_config(max_residential_per_country=1, max_datacenter_per_country=1, edge_per_node=1)
     text = vpngate.build_nodes_text(sample_data(), ["a.example.com:443"], cfg)
     lines = text.strip().splitlines()
-    assert len(lines) == 2
+    assert len(lines) == 1
     assert lines[0].startswith("a.example.com:443#日本-住宅-01$sstp://vpn:vpn@a.opengw.net:443")
-    assert lines[1].startswith("a.example.com:443#日本-机房-01$sstp://vpn:vpn@c.opengw.net:443")
 
 
 def test_build_nodes_text_sanitizes_remark_and_dedupes_links():
@@ -263,7 +263,9 @@ def test_build_nodes_text_sanitizes_remark_and_dedupes_links():
         {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
         {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
     ]}}}
-    cfg = make_config(edge_per_node=1)
+    cfg = make_config(
+        edge_per_node=1, allowed_countries=(), residential_only=False, max_latency_ms=0
+    )
     text = vpngate.build_nodes_text(data, ["edge.example.com:443"], cfg)
     lines = text.strip().splitlines()
     assert len(lines) == 1
@@ -287,7 +289,9 @@ def test_build_nodes_text_multi_edge_for_residential_and_fast():
             }
         }
     }
-    cfg = make_config(edge_per_node=2, fast_latency_ms=1500)
+    cfg = make_config(
+        edge_per_node=2, fast_latency_ms=1500, residential_only=False, max_latency_ms=0
+    )
     edges = ["e1.example.com:443", "e2.example.com:8443", "e3.example.com:443"]
     lines = vpngate.build_nodes_text(data, edges, cfg).strip().splitlines()
     assert len(lines) == 5
@@ -403,14 +407,17 @@ def test_build_outputs_stats_and_country_grouping():
         timed_out=0,
     )
     assert data["schema_version"] == vpngate.SCHEMA_VERSION
-    assert data["stats"]["success"] == 2
+    # 完美版过滤后只发布住宅节点；检测成功与被过滤数量单独统计
+    assert data["stats"]["success"] == 1
+    assert data["stats"]["detected_success"] == 2
+    assert data["stats"]["filtered_out"] == 1
     assert data["stats"]["failed"] == 1
     assert data["stats"]["worker_errors"] == 1
     assert data["stats"]["countries"] == 1
     group = data["countries"]["JP"]
-    assert group["count"] == 2
+    assert group["count"] == 1
     assert group["residential"] == 1
-    assert group["datacenter"] == 1
+    assert group["datacenter"] == 0
     assert group["nodes"][0]["host"] == "a.opengw.net"
     assert "available" not in data
 
@@ -420,3 +427,178 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+# ---------------------------------------------------------------------------
+# 完美版过滤：国家 / 住宅 / 风险 / 延迟 / 每国上限
+# ---------------------------------------------------------------------------
+def make_result(host="a.opengw.net", **overrides):
+    result = {
+        "host": host,
+        "port": 443,
+        "success": True,
+        "country": "Japan",
+        "country_code": "JP",
+        "residential": "residential",
+        "latency_ms": 120,
+        "worker_error": False,
+        "exit": {
+            "ip": "198.51.100.7",
+            "country": "Japan",
+            "country_code": "JP",
+            "is_datacenter": False,
+            "is_proxy": False,
+            "is_vpn": False,
+        },
+    }
+    result.update(overrides)
+    return result
+
+
+def test_perfect_filter_uses_exit_country_over_node_country():
+    cfg = make_config()
+    # 节点自称 JP，但实际出口在 DE -> 过滤
+    exit_de = make_result(exit={"country_code": "DE", "is_datacenter": False})
+    assert vpngate.is_eligible_node(exit_de, cfg) is False
+    # 节点自称 DE，但实际出口在 JP -> 保留
+    exit_jp = make_result(country="Germany", country_code="DE")
+    assert vpngate.is_eligible_node(exit_jp, cfg) is True
+    # 嵌套 location.country_code 与英文国家名也要能识别
+    nested = make_result(
+        country_code="DE",
+        exit={"location": {"country_code": "kr", "city": "Seoul"}, "is_datacenter": False},
+    )
+    assert vpngate.exit_country_code(nested) == "KR"
+    assert vpngate.is_eligible_node(nested, cfg) is True
+    by_name = make_result(country_code="", exit={"country": "Singapore", "is_datacenter": False})
+    assert vpngate.exit_country_code(by_name) == "SG"
+    # exit 缺失国家时回退节点 country_code
+    fallback = make_result(exit={"is_datacenter": False})
+    assert vpngate.is_eligible_node(fallback, cfg) is True
+
+
+def test_perfect_filter_residential_only():
+    cfg = make_config()
+    assert vpngate.is_eligible_node(make_result(), cfg) is True
+    assert vpngate.is_eligible_node(make_result(residential="datacenter"), cfg) is False
+    assert vpngate.is_eligible_node(make_result(residential="unknown"), cfg) is False
+    # MAX_DATACENTER_PER_COUNTRY=0 表示不限，不能当作清零手段
+    cfg_zero = make_config(max_datacenter_per_country=0)
+    assert vpngate.is_eligible_node(make_result(residential="datacenter"), cfg_zero) is False
+
+
+@pytest.mark.parametrize(
+    "exit_info",
+    [
+        {"country_code": "JP", "is_datacenter": True},
+        {"country_code": "JP", "is_datacenter": False, "is_proxy": True},
+        {"country_code": "JP", "is_datacenter": False, "is_vpn": True},
+        {"country_code": "JP", "isDatacenter": False, "isProxy": True},
+        {"country_code": "JP", "is_datacenter": False, "isVPN": "true"},
+        {"country_code": "JP", "is_datacenter": False, "security": {"is_proxy": 1}},
+        {"country_code": "JP", "is_datacenter": False, "risk": "high"},
+        {"country_code": "JP", "is_datacenter": False, "risk": {"level": "high"}},
+    ],
+)
+def test_perfect_filter_high_risk_exit(exit_info):
+    cfg = make_config()
+    assert vpngate.is_eligible_node(make_result(exit=exit_info), cfg) is False
+
+
+def test_perfect_filter_latency_limit_and_missing():
+    cfg = make_config()
+    assert cfg.max_latency_ms == 1000
+    assert vpngate.is_eligible_node(make_result(latency_ms=1000), cfg) is True
+    assert vpngate.is_eligible_node(make_result(latency_ms=1001), cfg) is False
+    assert vpngate.is_eligible_node(make_result(latency_ms=None), cfg) is False
+    assert vpngate.is_eligible_node(make_result(latency_ms="bad"), cfg) is False
+    # 显式关闭延迟限制时缺失延迟不再过滤
+    cfg_off = make_config(max_latency_ms=0)
+    assert vpngate.is_eligible_node(make_result(latency_ms=None), cfg_off) is True
+
+
+def test_perfect_filter_per_country_cap_and_latency_order():
+    cfg = make_config(edge_per_node=1)
+    assert cfg.max_residential_per_country == 20
+    assert cfg.edge_per_node == 1
+    nodes = [
+        make_result(host=f"n{i:02d}.opengw.net", latency_ms=900 - i * 10) for i in range(25)
+    ]
+    data = vpngate.build_outputs(
+        results=nodes,
+        raw_count=25,
+        sstp_count=25,
+        source="test",
+        worker_host="worker.example.com",
+        duration_s=1.0,
+        timed_out=0,
+        cfg=cfg,
+    )
+    lines = vpngate.build_nodes_text(data, ["edge.example.com:443"], cfg).strip().splitlines()
+    assert len(lines) == 20
+    # 延迟最低的 n24 排第一，延迟最高的 5 个被上限截掉
+    assert "n24.opengw.net" in lines[0]
+    assert all("n00.opengw.net" not in line for line in lines)
+
+
+def test_check_once_normalizes_nested_exit_and_risk_fields():
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "success": True,
+                "responseTime": 88,
+                "colo": "NRT",
+                "exit": {
+                    "ip": "198.51.100.9",
+                    "is_datacenter": False,
+                    "isProxy": False,
+                    "isVPN": True,
+                    "asn": {"asn": 1234, "org": "NTT EAST"},
+                    "location": {"country": "Japan", "country_code": "JP", "city": "Tokyo"},
+                },
+            }
+
+    class FakeSession:
+        def get(self, url, timeout=None):
+            return FakeResponse()
+
+    node = Node("a.opengw.net", 443, "1.1.1.1", "Japan", "JP")
+    result = vpngate._check_once(
+        node, FakeSession(), "https://w.example/check?sstp=vpn:vpn@", 5.0
+    )
+    assert result["success"] is True
+    assert result["exit"]["country_code"] == "JP"
+    assert result["exit"]["city"] == "Tokyo"
+    assert result["exit"]["is_datacenter"] is False
+    assert result["exit"]["is_proxy"] is False
+    assert result["exit"]["is_vpn"] is True
+    assert result["exit_country_code"] == "JP"
+    # 住宅但 is_vpn 为真 -> 高风险过滤
+    assert vpngate.is_eligible_node(result, make_config()) is False
+
+
+def test_config_load_perfect_defaults(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "https://check.workers.dev/check?sstp=vpn:vpn@")
+    for key in (
+        "ALLOWED_COUNTRIES",
+        "RESIDENTIAL_ONLY",
+        "MAX_LATENCY_MS",
+        "MIN_ELIGIBLE_NODES",
+        "MAX_RESIDENTIAL_PER_COUNTRY",
+        "EDGE_PER_NODE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    cfg = vpngate.Config.load()
+    assert cfg.allowed_countries == ("JP", "US", "SG", "HK", "KR", "VN", "TH")
+    assert cfg.residential_only is True
+    assert cfg.max_latency_ms == 1000
+    assert cfg.min_eligible_nodes == 1
+    assert cfg.max_residential_per_country == 20
+    assert cfg.edge_per_node == 2
+
+    monkeypatch.setenv("ALLOWED_COUNTRIES", "jp, us")
+    assert vpngate.Config.load().allowed_countries == ("JP", "US")
+    monkeypatch.setenv("ALLOWED_COUNTRIES", "*")
+    assert vpngate.Config.load().allowed_countries == ()

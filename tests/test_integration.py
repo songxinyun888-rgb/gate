@@ -44,6 +44,8 @@ CHECK_OK = {
         "continent": "AS",
         "asn": {"asn": 1234, "name": "NTT", "org": "NTT EAST"},
         "is_datacenter": False,
+        "is_proxy": False,
+        "is_vpn": False,
     },
 }
 
@@ -111,7 +113,17 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "EDGE_PER_NODE"):
+    for key in (
+        "DOMAIN",
+        "MAX_CHECK_NODES",
+        "MIN_SUCCESS_RATIO",
+        "EDGE_PER_NODE",
+        "ALLOWED_COUNTRIES",
+        "RESIDENTIAL_ONLY",
+        "MAX_LATENCY_MS",
+        "MIN_ELIGIBLE_NODES",
+        "MAX_RESIDENTIAL_PER_COUNTRY",
+    ):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
