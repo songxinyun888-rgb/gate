@@ -1,12 +1,12 @@
 name: VPN Gate Node Check
 
-# 模板仓库默认不自动运行；Fork 后如需定时更新，取消下方 schedule 两行的 # 注释即可。
-# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 2~4 小时一次（如 '0 */2 * * *'），
+# 完美版全自动：每 2 小时定时更新，也可手动触发。
+# 额度建议：Cloudflare Workers 免费日额 10 万次，每 2 小时一次，
 # 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
 
 on:
-  # schedule:
-  #   - cron: '0 */2 * * *'
+  schedule:
+    - cron: '0 */2 * * *'
   workflow_dispatch:
     inputs:
       max_nodes:
@@ -65,8 +65,15 @@ jobs:
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
           CHECK_RETRIES: '1'
-          EDGE_PER_NODE: '3'
+          EDGE_PER_NODE: '2'
           MIN_SUCCESS_RATIO: '0'
+          # 完美版过滤：只留指定国家家宽住宅、低风险、低延迟出口
+          ALLOWED_COUNTRIES: 'JP,US,SG,HK,KR,VN,TH'
+          RESIDENTIAL_ONLY: '1'
+          MAX_LATENCY_MS: '1000'
+          MAX_RESIDENTIAL_PER_COUNTRY: '20'
+          # 至少保留 1 个合格节点才发布；为 0 个时拒绝发布、保留旧订阅
+          MIN_ELIGIBLE_NODES: '1'
         run: python vpngate.py
 
       - name: Ensure GitHub Pages is enabled
