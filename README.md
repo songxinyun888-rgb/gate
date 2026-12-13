@@ -13,6 +13,7 @@
 - Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟，并支持失败自动重试，降低偶发超时误杀
 - **优选入口自动探活与多端口轮换**：内置 443 + 8443 混合 Cloudflare 优选域名池，运行前自动校验 `/cdn-cgi/trace` 剔除失效域名，住宅与低延迟节点自动分配多条入口互为备份
 - 检测结果自动按国家/地区归类，住宅出口优先
+- **完美版过滤（默认开启）**：只保留日本、美国、新加坡、香港、韩国、越南、泰国的家宽住宅出口；机房/未知属性、高风险（`is_datacenter` / `is_proxy` / `is_vpn`）、高延迟节点全部过滤
 - 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`）
 - 源站全部失败或检测整体失败时**拒绝发布**，不会用空结果覆盖你上一份订阅
 - 所有配置走环境变量 / GitHub Secret，不写死域名
@@ -45,21 +46,32 @@ GitHub Actions (手动或 cron)
    - 仪表盘：`https://<你的用户名>.github.io/<仓库名>/`
 5. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
 
-## 自动更新（可选）
+## 自动更新（全自动）
 
-模板默认**不配置定时任务**，避免给你的仓库带来意外消耗。需要自动更新时，在 `.github/workflows/check.yml` 里取消注释：
+完美版默认**每 2 小时自动更新**，同时保留手动触发（`workflow_dispatch`）：
 
 ```yaml
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
 ```
 
 注意事项：
 
-- GitHub 的定时任务最小间隔约 5 分钟，但实际通常会延迟几分钟，不保证准点。
+- GitHub 的定时任务按 UTC 计算，实际通常会延迟几分钟，不保证准点。
 - 仓库连续 60 天没有提交，定时任务会被 GitHub 自动停用。
-- 需要固定时间就写 UTC 时间，例如北京时间 08:00 = `0 0 * * *`。
+- 某一轮检测全部失败、或完美版过滤后没有合格节点时，本次**拒绝发布**，保留上一份订阅，不会用空结果覆盖。
+
+## 完美版过滤规则
+
+默认规则（全部可通过环境变量调整，见配置表）：
+
+1. **国家**：只保留实际出口为 `JP,US,SG,HK,KR,VN,TH` 的节点。优先使用检测返回的出口国家（兼容 `exit.country_code`、`exit.location.country_code` 等结构），缺失时才回退节点自带国家。
+2. **家宽住宅**：只保留住宅属性节点，机房与未知属性全部过滤。注意 `MAX_DATACENTER_PER_COUNTRY=0` 在本项目表示“不限”，不是清零；清零靠 `RESIDENTIAL_ONLY=1` 过滤本身。
+3. **低风险**：出口 `is_datacenter` / `is_proxy` / `is_vpn`（兼容 `isProxy` / `isVPN` 等命名与嵌套结构）任一为真、或风险等级明确标为 high，即过滤。
+4. **低延迟**：延迟缺失或超过 `MAX_LATENCY_MS`（默认 `1000`）即过滤；按延迟升序排列，每国默认最多保留 20 个住宅节点，每个节点默认分配 2 条优选入口。
+5. **最少发布保护**：过滤后合格节点少于 `MIN_ELIGIBLE_NODES`（默认 `1`）时拒绝发布、保留旧订阅。阈值只设 1 是为了避免严格过滤下某一轮暂时无合格节点就长期不更新；设得更高能保证订阅数量，但也更容易整轮不发布。
 
 ## 配置项
 
@@ -69,14 +81,18 @@ on:
 | :--- | :--- | :--- |
 | `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出 |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
-| `CHECK_CONCURRENCY` | `24` | 并发检测数，建议 16–32 |
-| `CHECK_TIMEOUT` | `30` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
+| `CHECK_CONCURRENCY` | `20` | 并发检测数，建议 16–24，过高易触发 Worker 限流 |
+| `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_RETRIES` | `1` | 单节点检测失败后的重试次数，`0` 表示不重试 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
-| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取 |
-| `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
-| `MAX_RESIDENTIAL_PER_COUNTRY` | `50` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
-| `MAX_DATACENTER_PER_COUNTRY` | `30` | 每个国家/地区写入 nodes.txt 的机房/未知节点上限 |
+| `MAX_CHECK_NODES` | `150` | 最多检测多少个节点，`0` 表示全部；名单国家候选优先，其次按 Ping 从低到高取 |
+| `MIN_SUCCESS_RATIO` | `0` | 检测成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
+| `ALLOWED_COUNTRIES` | `JP,US,SG,HK,KR,VN,TH` | 只保留这些实际出口国家/地区；设为空或 `*` / `ALL` 表示不限制 |
+| `RESIDENTIAL_ONLY` | `1` | `1` 只保留家宽住宅，机房/未知全部过滤；`0` 恢复旧行为 |
+| `MAX_LATENCY_MS` | `1000` | 延迟上限（毫秒），缺失或超限过滤；`0` 表示不限制延迟 |
+| `MIN_ELIGIBLE_NODES` | `1` | 过滤后合格节点少于该数时拒绝发布、保留旧订阅 |
+| `MAX_RESIDENTIAL_PER_COUNTRY` | `20` | 每个国家/地区写入 nodes.txt 的住宅节点上限，`0` 表示不限 |
+| `MAX_DATACENTER_PER_COUNTRY` | `30` | 每个国家/地区写入 nodes.txt 的机房/未知节点上限，`0` 表示不限（完美版默认已被 `RESIDENTIAL_ONLY` 过滤） |
 | `EDGE_PER_NODE` | `2` | 住宅和低延迟节点分配的优选入口备份数（`1` 表示不复制多线） |
 | `FAST_LATENCY_MS` | `1500` | 判定低延迟节点的阈值（毫秒），低于等于该值也会分配多入口备份 |
 | `PROBE_EDGES` | `1` | 是否对优选入口执行 Cloudflare `/cdn-cgi/trace` 探活过滤（`0` 关闭） |

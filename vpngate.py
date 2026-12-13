@@ -7,7 +7,8 @@
   3. (host, port) + (ip, port) 双重去重 → 按 Ping/Score 预排序 → 按上限截断（保护 Worker 免费额度）
   4. 并发调用检测 Worker（仅对瞬态超时重试，遇 HTTP 429 自动熔断）
   5. 合并静态多端口三网优选域名与优选 API 端点，并发执行真 Cloudflare 探活（不消耗 Worker 额度）
-  6. 住宅与低延迟出口分配多条不同主机的活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt
+  6. 完美版过滤：只保留指定国家、家宽住宅、低风险、低延迟的实际出口
+  7. 住宅与低延迟出口分配多条不同主机的活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt
 
 配置全部来自环境变量。模板仓库约定：用户只需在仓库里配置 Secret `DOMAIN`，
 工作流会拼出检测地址；本地运行时可以直接设置 CHECK_WORKER。
@@ -155,6 +156,25 @@ COUNTRY_ZH = {
     "MN": "蒙古", "NP": "尼泊尔", "LK": "斯里兰卡", "MM": "缅甸",
 }
 
+# 完美版默认只保留这些实际出口国家/地区（可用 ALLOWED_COUNTRIES 覆盖）
+DEFAULT_ALLOWED_COUNTRIES = ("JP", "US", "SG", "HK", "KR", "VN", "TH")
+
+# 检测接口偶尔只给英文国家名不给代码时，用它兜底识别（只收录能确认的常见写法）
+COUNTRY_NAME_TO_CODE = {
+    "japan": "JP",
+    "united states": "US",
+    "united states of america": "US",
+    "usa": "US",
+    "singapore": "SG",
+    "hong kong": "HK",
+    "south korea": "KR",
+    "korea": "KR",
+    "republic of korea": "KR",
+    "vietnam": "VN",
+    "viet nam": "VN",
+    "thailand": "TH",
+}
+
 _PROTO_TCP_RE = re.compile(r"^proto\s+(tcp|tcp4|tcp6|tcp-client)\b", re.M)
 _REMOTE_RE = re.compile(r"^remote\s+(\S+)\s+(\d+)", re.M)
 
@@ -221,6 +241,25 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw in ("0", "false", "no", "off"):
         return False
     return default
+
+
+def _env_countries(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """解析逗号分隔的国家代码名单；设为空或 * / ALL 表示不限制国家。"""
+    if name not in os.environ:
+        return default
+    raw = os.environ[name].strip()
+    if not raw or raw.upper() in ("*", "ALL"):
+        return ()
+    codes: list[str] = []
+    for item in raw.split(","):
+        code = item.strip().upper()
+        if not code:
+            continue
+        if not re.fullmatch(r"[A-Z]{2}", code):
+            raise ConfigError(f"{name} 需要是逗号分隔的 2 字母国家代码，当前值：{raw!r}")
+        if code not in codes:
+            codes.append(code)
+    return tuple(codes)
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -376,11 +415,16 @@ class Config:
     max_datacenter_per_country: int
     vpngate_extra_mirrors: tuple[str, ...] = DEFAULT_VPNGATE_EXTRA_MIRRORS
     check_retries: int = 1
-    edge_per_node: int = 3
+    edge_per_node: int = 2
     fast_latency_ms: int = 1500
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
     merge_mirror: bool = True
+    # 完美版过滤（空 allowed_countries = 不限制国家；max_latency_ms=0 = 不限制延迟）
+    allowed_countries: tuple[str, ...] = DEFAULT_ALLOWED_COUNTRIES
+    residential_only: bool = True
+    max_latency_ms: int = 1000
+    min_eligible_nodes: int = 1
 
     @classmethod
     def load(cls) -> "Config":
@@ -420,15 +464,19 @@ class Config:
             optimal_api=os.environ.get("OPTIMAL_API", DEFAULT_OPTIMAL_API),
             nodes_url=derive_nodes_url(),
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
-            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 50),
+            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 30),
             vpngate_extra_mirrors=extra_mirrors,
             check_retries=_env_int("CHECK_RETRIES", 1, minimum=0),
-            edge_per_node=_env_int("EDGE_PER_NODE", 3, minimum=1),
+            edge_per_node=_env_int("EDGE_PER_NODE", 2, minimum=1),
             fast_latency_ms=_env_int("FAST_LATENCY_MS", 1500, minimum=0),
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
+            allowed_countries=_env_countries("ALLOWED_COUNTRIES", DEFAULT_ALLOWED_COUNTRIES),
+            residential_only=_env_bool("RESIDENTIAL_ONLY", True),
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 1000, minimum=0),
+            min_eligible_nodes=_env_int("MIN_ELIGIBLE_NODES", 1, minimum=0),
         )
 
 
@@ -758,6 +806,196 @@ def classify_network(org: str | None, is_datacenter: bool | None) -> str:
     return "unknown"
 
 
+def _as_bool(value: Any) -> bool | None:
+    """把检测接口可能返回的 bool / 0-1 / 字符串布尔归一化；无法确认时返回 None。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "yes", "1"):
+            return True
+        if lowered in ("false", "no", "0"):
+            return False
+    return None
+
+
+def _first_present(mapping: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None and mapping[key] != "":
+            return mapping[key]
+    return None
+
+
+def _nested_dicts(exit_info: dict[str, Any]) -> list[dict[str, Any]]:
+    """出口信息本体 + 常见嵌套层（location / geo / risk / security / flags）。"""
+    layers = [exit_info]
+    for key in ("location", "geo", "risk", "security", "flags"):
+        nested = exit_info.get(key)
+        if isinstance(nested, dict):
+            layers.append(nested)
+    return layers
+
+
+def _country_code_from_value(value: Any) -> str | None:
+    if isinstance(value, dict):
+        for key in ("country_code", "countryCode", "code", "country_short", "countryShort", "cc"):
+            code = _country_code_from_value(value.get(key))
+            if code:
+                return code
+        return _country_code_from_value(value.get("name") or value.get("country"))
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if re.fullmatch(r"[A-Za-z]{2}", text):
+        return text.upper()
+    return COUNTRY_NAME_TO_CODE.get(text.lower())
+
+
+def exit_country_code(node: dict[str, Any]) -> str:
+    """实际出口国家代码：优先检测返回的 exit，缺失时才回退节点自带 country_code。"""
+    exit_info = node.get("exit") if isinstance(node.get("exit"), dict) else {}
+    for layer in _nested_dicts(exit_info):
+        for key in ("country_code", "countryCode", "country_short", "countryShort", "cc", "country"):
+            code = _country_code_from_value(layer.get(key))
+            if code:
+                return code
+    code = _country_code_from_value(node.get("exit_country_code"))
+    if code:
+        return code
+    return str(node.get("country_code") or "").strip().upper()
+
+
+def exit_risk_flags(node: dict[str, Any]) -> dict[str, bool | None]:
+    """从 exit（兼容嵌套与不同命名）提取 is_datacenter / is_proxy / is_vpn。"""
+    exit_info = node.get("exit") if isinstance(node.get("exit"), dict) else {}
+    aliases = {
+        "is_datacenter": ("is_datacenter", "isDatacenter", "is_data_center", "datacenter", "isDataCenter"),
+        "is_proxy": ("is_proxy", "isProxy", "proxy"),
+        "is_vpn": ("is_vpn", "isVpn", "isVPN", "vpn"),
+    }
+    flags: dict[str, bool | None] = {}
+    for flag, keys in aliases.items():
+        value: bool | None = None
+        for layer in _nested_dicts(exit_info):
+            parsed = _as_bool(_first_present(layer, keys))
+            if parsed is not None:
+                value = parsed
+                break
+        flags[flag] = value
+    return flags
+
+
+def _is_high_risk_label(node: dict[str, Any]) -> bool:
+    """risk / risk_level 明确标为 high 等高风险等级时过滤；未知量纲的数字不猜阈值。"""
+    exit_info = node.get("exit") if isinstance(node.get("exit"), dict) else {}
+    for layer in _nested_dicts(exit_info):
+        for key in ("risk", "risk_level", "riskLevel", "level"):
+            value = layer.get(key)
+            if isinstance(value, str) and value.strip().lower() in (
+                "high", "severe", "critical", "高", "高风险",
+            ):
+                return True
+    return False
+
+
+def _latency_value(node: dict[str, Any]) -> float | None:
+    raw = node.get("latency_ms")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def is_eligible_node(node: dict[str, Any], cfg: Config) -> bool:
+    """完美版过滤：指定国家 + 家宽住宅 + 低风险 + 低延迟，任一不满足即过滤。"""
+    if not node.get("success", True):
+        return False
+    if cfg.allowed_countries and exit_country_code(node) not in cfg.allowed_countries:
+        return False
+    if cfg.residential_only and node.get("residential") != "residential":
+        return False
+    flags = exit_risk_flags(node)
+    if any(value is True for value in flags.values()):
+        return False
+    if _is_high_risk_label(node):
+        return False
+    if cfg.max_latency_ms > 0:
+        latency = _latency_value(node)
+        if latency is None or latency > cfg.max_latency_ms:
+            return False
+    return True
+
+
+def filter_eligible(results: list[dict[str, Any]], cfg: Config) -> list[dict[str, Any]]:
+    return [node for node in results if node.get("success") and is_eligible_node(node, cfg)]
+
+
+def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
+    """住宅优先、延迟升序；同延迟用 Ping 与主机名做确定性次序，避免并发完成顺序抖动产物。"""
+    latency = _latency_value(node)
+    ping = node.get("ping")
+    return (
+        node.get("residential") != "residential",
+        latency is None,
+        latency or 0,
+        ping is None,
+        ping or 0,
+        str(node.get("host") or ""),
+    )
+
+
+def normalize_exit(exit_info: dict[str, Any]) -> dict[str, Any]:
+    """把不同检测接口的 exit 结构归一化成 data.json 的固定字段（含风险标记）。"""
+    layers = _nested_dicts(exit_info)
+    location = exit_info.get("location") if isinstance(exit_info.get("location"), dict) else {}
+    asn_raw = exit_info.get("asn")
+    if isinstance(asn_raw, dict):
+        asn_number = asn_raw.get("asn") or asn_raw.get("number")
+        org = str(asn_raw.get("org") or asn_raw.get("name") or "")
+    else:
+        asn_number = asn_raw
+        org = str(exit_info.get("org") or exit_info.get("isp") or "")
+    if not org:
+        org = str(_first_present(exit_info, ("org", "isp", "organization")) or "")
+
+    def pick(keys: tuple[str, ...]) -> Any:
+        for layer in layers:
+            value = _first_present(layer, keys)
+            if value is not None:
+                return value
+        return None
+
+    country_value = pick(("country", "country_name", "countryName"))
+    if isinstance(country_value, dict):
+        country_name = country_value.get("name") or country_value.get("country")
+    else:
+        country_name = country_value
+    flags = exit_risk_flags({"exit": exit_info})
+    normalized: dict[str, Any] = {
+        "ip": exit_info.get("ip"),
+        "country": country_name,
+        "country_code": exit_country_code({"exit": exit_info}) or None,
+        "city": pick(("city",)),
+        "continent": pick(("continent", "continent_code")),
+        "asn": asn_number,
+        "org": org,
+        "is_datacenter": flags["is_datacenter"],
+        "is_proxy": flags["is_proxy"],
+        "is_vpn": flags["is_vpn"],
+    }
+    risk = pick(("risk", "risk_level", "riskLevel"))
+    if risk is not None and not isinstance(risk, dict):
+        normalized["risk"] = risk
+    if location and normalized["city"] is None:
+        normalized["city"] = location.get("city")
+    return normalized
+
+
 # ---------------------------------------------------------------------------
 # 检测（智能重试 + HTTP 429 熔断，保护 Cloudflare Worker 免费额度）
 # ---------------------------------------------------------------------------
@@ -807,27 +1045,21 @@ def _check_once(
         success = bool(payload.get("success"))
         result["success"] = success
         result["status"] = "success" if success else "failed"
-        result["latency_ms"] = payload.get("responseTime")
+        result["latency_ms"] = _first_present(
+            payload, ("responseTime", "response_time", "latency_ms", "latency", "elapsed_ms")
+        )
         result["colo"] = payload.get("colo")
         result["error"] = None if success else (
             payload.get("error") or payload.get("message") or "check failed"
         )
 
         exit_info = payload.get("exit") or {}
-        if success and exit_info:
-            asn = exit_info.get("asn") or {}
-            org = str(asn.get("org") or asn.get("name") or "")
-            result["exit"] = {
-                "ip": exit_info.get("ip"),
-                "country": exit_info.get("country"),
-                "country_code": exit_info.get("country_code"),
-                "city": exit_info.get("city"),
-                "continent": exit_info.get("continent"),
-                "asn": asn.get("asn"),
-                "org": org,
-                "is_datacenter": exit_info.get("is_datacenter"),
-            }
-            result["residential"] = classify_network(org, exit_info.get("is_datacenter"))
+        if success and isinstance(exit_info, dict) and exit_info:
+            result["exit"] = normalize_exit(exit_info)
+            result["exit_country_code"] = result["exit"].get("country_code")
+            result["residential"] = classify_network(
+                result["exit"].get("org"), result["exit"].get("is_datacenter")
+            )
         elif success:
             result["residential"] = "unknown"
         return result
@@ -1131,12 +1363,36 @@ def build_outputs(
     edge_total: int = 0,
     edge_alive: int = 0,
     worker_requests: int = 0,
+    cfg: Config | None = None,
 ) -> dict[str, Any]:
-    available = [r for r in results if r.get("success")]
+    # 完美版过滤在产物层生效：data.json / 仪表盘 / nodes.txt 都不发布不合格节点。
+    # cfg 缺省时用完美版默认规则（与 Config 字段默认值一致）。
+    if cfg is None:
+        cfg = Config(
+            vpngate_api="",
+            vpngate_mirror="",
+            worker_base="",
+            concurrency=1,
+            check_timeout=1.0,
+            deadline_s=30.0,
+            http_timeout=1.0,
+            max_check_nodes=0,
+            public_dir="",
+            template_html="",
+            edge_hosts=(),
+            optimal_api="",
+            nodes_url="",
+            min_success_ratio=0.0,
+            max_residential_per_country=20,
+            max_datacenter_per_country=30,
+        )
+    detected = [r for r in results if r.get("success")]
+    available = filter_eligible(results, cfg)
     countries: dict[str, dict[str, Any]] = {}
     for node in available:
-        code = (node.get("country_code") or "").upper() or "??"
-        name = node.get("country") or COUNTRY_ZH.get(code) or code
+        code = exit_country_code(node) or "??"
+        exit_info = node.get("exit") if isinstance(node.get("exit"), dict) else {}
+        name = COUNTRY_ZH.get(code) or exit_info.get("country") or node.get("country") or code
         group = countries.setdefault(
             code, {"code": code, "name": name, "count": 0, "residential": 0, "datacenter": 0, "unknown": 0, "nodes": []}
         )
@@ -1149,16 +1405,17 @@ def build_outputs(
         group["residential"] = sum(1 for n in group["nodes"] if n.get("residential") == "residential")
         group["datacenter"] = sum(1 for n in group["nodes"] if n.get("residential") == "datacenter")
         group["unknown"] = group["count"] - group["residential"] - group["datacenter"]
-        group["nodes"].sort(
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0)
-        )
+        group["nodes"].sort(key=_node_sort_key)
 
     stats = {
         "raw_nodes": raw_count,
         "sstp_nodes": sstp_count,
         "checked": len(results),
+        # success = 通过完美版过滤、实际发布的可用出口；检测成功但被过滤的单独计数
         "success": len(available),
-        "failed": len(results) - len(available),
+        "detected_success": len(detected),
+        "filtered_out": len(detected) - len(available),
+        "failed": len(results) - len(detected),
         "worker_errors": sum(1 for r in results if r.get("worker_error")),
         "worker_requests": worker_requests,
         "timed_out": timed_out,
@@ -1181,22 +1438,37 @@ def build_outputs(
 
 
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
-    """生成订阅清单；住宅与低延迟出口分配多条不同主机的活跃优选入口互为备份。"""
+    """生成订阅清单；住宅与低延迟出口分配多条不同主机的活跃优选入口互为备份。
+
+    这里再做一次完美版过滤（防御性）：即使 data 来自旧产物或外部构造，
+    不在名单国家、非住宅、高风险、高延迟的节点也不会进入 nodes.txt。
+    注意上限语义：MAX_*_PER_COUNTRY=0 表示不限，不是清零；清零靠过滤规则本身。
+    """
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
     lines: list[str] = []
     seen_links: set[str] = set()
     index = 0
+    country_order = {code: i for i, code in enumerate(cfg.allowed_countries)}
     ordered = sorted(
         data["countries"].items(),
-        key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
+        key=lambda kv: (
+            country_order.get(str(kv[1].get("code") or kv[0]).upper(), len(country_order)),
+            -int(kv[1].get("count") or 0),
+            str(kv[1].get("code") or kv[0]),
+        ),
     )
     for code, group in ordered:
         name = COUNTRY_ZH.get(code) or group.get("name") or code
-        nodes = sorted(
-            group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
-        )
+        eligible = []
+        for node in group["nodes"]:
+            candidate = {**node, "success": node.get("success", True)}
+            if not exit_country_code(candidate):
+                # 旧产物节点可能只有分组国家、没有出口字段，此时以分组为准
+                candidate["country_code"] = str(code).upper()
+            if is_eligible_node(candidate, cfg) and exit_country_code(candidate) == str(code).upper():
+                eligible.append(node)
+        nodes = sorted(eligible, key=_node_sort_key)
         residential = [n for n in nodes if n.get("residential") == "residential"]
         others = [n for n in nodes if n.get("residential") != "residential"]
         res_picked = (
@@ -1303,7 +1575,8 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| 原始节点 | {stats['raw_nodes']} |\n",
         f"| SSTP 候选 | {stats['sstp_nodes']} |\n",
         f"| 已检测 | {stats['checked']} |\n",
-        f"| 可用出口 | {stats['success']} |\n",
+        f"| 可用出口（完美版过滤后） | {stats['success']} |\n",
+        f"| 检测成功 / 被过滤 | {stats.get('detected_success', stats['success'])} / {stats.get('filtered_out', 0)} |\n",
         f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
         f"| Worker 请求消耗 | {worker_reqs}（占免费日额 {quota_pct:.2f}%）|\n",
         f"| 国家/地区 | {stats['countries']} |\n",
@@ -1350,6 +1623,14 @@ def main() -> None:
         f"并发 {cfg.concurrency}, 重试 {cfg.check_retries}, 单节点超时 {cfg.check_timeout}s, "
         f"检测上限 {cfg.max_check_nodes or '不限'}, 优质节点入口倍数 x{cfg.edge_per_node}",
     )
+    log(
+        "CONFIG",
+        "完美版过滤: 国家 "
+        f"{','.join(cfg.allowed_countries) or '不限'}, "
+        f"{'只留家宽住宅' if cfg.residential_only else '允许机房/未知'}, "
+        f"延迟上限 {cfg.max_latency_ms or '不限'}ms, 每国住宅上限 "
+        f"{cfg.max_residential_per_country or '不限'}, 最少发布 {cfg.min_eligible_nodes} 个",
+    )
 
     rows, source = fetch_vpngate(cfg, api_session)
     raw_count = len(rows)
@@ -1362,6 +1643,11 @@ def main() -> None:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
     unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    if cfg.allowed_countries:
+        # 只做优先排序不预先排除：实际出口以检测为准，源国家不在名单也可能出口在名单内；
+        # 但检测额度有限时先测更可能入选的候选，提高完美版命中率。
+        allowed = set(cfg.allowed_countries)
+        unique_nodes.sort(key=lambda n: n.country_code not in allowed)
     total_unique = len(unique_nodes)
     if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
@@ -1405,6 +1691,21 @@ def main() -> None:
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
 
+    eligible = filter_eligible(results, cfg)
+    log(
+        "RESULT",
+        f"检测成功 {len(success)} 个，完美版过滤后保留 {len(eligible)} 个"
+        f"（过滤掉 {len(success) - len(eligible)} 个）",
+    )
+    if len(eligible) < cfg.min_eligible_nodes:
+        # 默认只要求至少 1 个：严格过滤下某一轮可能暂时没有合格节点，
+        # 此时保留旧订阅比发布空/劣质订阅好；阈值设太高则可能长期不更新。
+        die(
+            "RESULT",
+            f"完美版过滤后仅 {len(eligible)} 个可用出口，低于最少发布数 "
+            f"{cfg.min_eligible_nodes}，本次不发布（保留上一次产物）",
+        )
+
     edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
     edge_alive = len(edge_hosts)
 
@@ -1420,6 +1721,7 @@ def main() -> None:
         edge_total=edge_total,
         edge_alive=edge_alive,
         worker_requests=worker_requests,
+        cfg=cfg,
     )
 
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
